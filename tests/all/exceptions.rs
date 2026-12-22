@@ -707,3 +707,107 @@ fn catch_in_large_frame(config: &mut Config) -> Result<()> {
     assert_eq!(caught, 42);
     Ok(())
 }
+
+/// A non-reference `catch` of a tag with several `externref` fields must keep
+/// the caught exception rooted while its fields are unpacked.
+///
+/// With the DRC collector, the read barrier for the first field can force a
+/// GC. Once the pending exception has been exposed to Wasm, the landing pad's
+/// copy of the `exnref` is its only root, so if it is not kept on a
+/// stack-map-visible slot, the exception object and its other `externref`
+/// fields are freed before they are read.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn catch_unpacking_externref_fields_keeps_exception_alive() -> Result<()> {
+    for strategy in [Strategy::Cranelift, Strategy::Winch] {
+        let mut config = Config::new();
+        config.strategy(strategy);
+        config.collector(Collector::DeferredReferenceCounting);
+        config.gc_support(true);
+        config.wasm_exceptions(true);
+        config.wasm_reference_types(true);
+        let Ok(engine) = Engine::new(&config) else {
+            continue;
+        };
+        let module = Module::new(
+            &engine,
+            r#"
+            (module
+              (import "" "make" (func $make (param i32) (result externref)))
+              (tag $t (param externref externref))
+              (global $g (export "g") (mut externref) (ref.null extern))
+
+              ;; Throw `(make 1, make 2)` and catch it by reference.
+              ;; Force a GC (through a read barrier on `$g`, which holds an
+              ;; `externref` that has not yet been exposed to Wasm)
+              ;; so both payloads are kept alive only by the exception
+              ;; object. Then fill the over-approximated stack roots list
+              ;; so the next read barrier forces another GC, and rethrow.
+              (func $f
+                (local $e exnref)
+                (local $i i32)
+                (block $caught (result externref externref exnref)
+                  (try_table (catch_ref $t $caught)
+                    (throw $t (call $make (i32.const 1)) (call $make (i32.const 2))))
+                  unreachable)
+                local.set $e
+                drop
+                drop
+                (loop $l
+                  (drop (call $make (i32.const 0)))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br_if $l (i32.lt_u (local.get $i) (i32.const 1100))))
+                (drop (global.get $g))
+                (local.set $i (i32.const 0))
+                (loop $l
+                  (drop (call $make (i32.const 0)))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br_if $l (i32.lt_u (local.get $i) (i32.const 1100))))
+                (throw_ref (local.get $e)))
+
+              (func (export "run") (result externref externref)
+                (block $caught (result externref externref)
+                  (try_table (catch $t $caught) (call $f))
+                  unreachable)))
+            "#,
+        )?;
+        let mut store = Store::new(&engine, ());
+        let make = Func::wrap(
+            &mut store,
+            |mut cx: Caller<'_, ()>, id: i32| -> Result<Option<Rooted<ExternRef>>> {
+                Ok(Some(ExternRef::new(&mut cx, id)?))
+            },
+        );
+        let instance = Instance::new(&mut store, &module, &[make.into()])?;
+        {
+            let mut scope = RootScope::new(&mut store);
+            let r = ExternRef::new(&mut scope, -1i32)?;
+            let g = instance.get_global(&mut scope, "g").unwrap();
+            g.set(&mut scope, Val::ExternRef(Some(r.into())))?;
+        }
+        let run = instance
+            .get_typed_func::<(), (Option<Rooted<ExternRef>>, Option<Rooted<ExternRef>>)>(
+                &mut store, "run",
+            )?;
+
+        let mut scope = RootScope::new(&mut store);
+        let (a, b) = run.call(&mut scope, ())?;
+        let a = a.unwrap().to_owned_rooted(&mut scope)?;
+        let b = b.unwrap().to_owned_rooted(&mut scope)?;
+        // Allocate new objects that could reuse freed slots, then collect.
+        for _ in 0..8 {
+            ExternRef::new(&mut scope, 0i32)?;
+        }
+        scope.as_context_mut().gc(None)?;
+        let get = |scope: &RootScope<&mut Store<()>>, r: &OwnedRooted<ExternRef>| {
+            *r.data(scope)
+                .unwrap()
+                .unwrap()
+                .downcast_ref::<i32>()
+                .unwrap()
+        };
+        assert_eq!(get(&scope, &a), 1, "{strategy:?}");
+        assert_eq!(get(&scope, &b), 2, "{strategy:?}");
+    }
+    Ok(())
+}

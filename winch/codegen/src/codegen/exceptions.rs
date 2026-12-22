@@ -196,9 +196,17 @@ where
 
         let mut object_addr = self.emit_gc_ref_addr(exception_reg, heap_base)?;
         self.context.free_reg(heap_base);
-        if exception_ty.is_none() {
-            self.context.free_reg(exception_reg);
-        }
+
+        // The exception reference must stay rooted while its fields are
+        // unpacked, even for non-reference catches: a builtin call or DRC read
+        // barrier below may trigger a GC, and once the pending exception has
+        // been exposed to Wasm this value can be the only root keeping the
+        // exception object (and the references it holds) alive. Spilling it
+        // as a typed `exnref` makes it visible to the GC stack maps.
+        let exn_root_ty = WasmValType::Ref(WasmRefType {
+            nullable: false,
+            heap_type: WasmHeapType::Exn,
+        });
         for (field_ty, field_offset) in fields {
             let ty = match field_ty {
                 WasmStorageType::Val(ty @ WasmValType::Ref(r))
@@ -210,14 +218,12 @@ where
                         .load(addr, writable!(func_ref_id), OperandSize::S32)?;
 
                     // The builtin call can clobber allocated registers. Preserve
-                    // the object address, and for reference catches the
-                    // exception, beneath the call's arguments.
+                    // the object address and the (rooted) exception beneath the
+                    // call's arguments.
                     self.context.stack.push(TypedReg::i64(object_addr).into());
-                    if let Some(ty) = exception_ty {
-                        self.context
-                            .stack
-                            .push(TypedReg::new(ty, exception_reg).into());
-                    }
+                    self.context
+                        .stack
+                        .push(TypedReg::new(exn_root_ty, exception_reg).into());
                     self.context.stack.push(TypedReg::i32(func_ref_id).into());
                     self.context.stack.push(Val::i32(
                         ModuleInternedTypeIndex::reserved_value()
@@ -234,9 +240,7 @@ where
                     )?;
 
                     let func_ref = self.context.pop_to_reg(self.masm, None)?;
-                    if exception_ty.is_some() {
-                        exception_reg = self.context.pop_to_reg(self.masm, None)?.reg;
-                    }
+                    exception_reg = self.context.pop_to_reg(self.masm, None)?.reg;
                     object_addr = self.context.pop_to_reg(self.masm, None)?.reg;
                     self.context
                         .stack
@@ -248,22 +252,19 @@ where
                 {
                     let addr = self.masm.address_at_reg(object_addr, field_offset)?;
                     if gc_codegen_config.collector() == Collector::DeferredReferenceCounting {
-                        // The DRC read barrier can make an out-of-line call.
-                        // Preserve the object address, and for reference catches
-                        // the exception, across the call.
+                        // The DRC read barrier can make an out-of-line call
+                        // that may trigger a GC. Preserve the object address
+                        // and keep the exception rooted across the call so the
+                        // exception object and its remaining fields stay alive.
                         let gc_ref = self.context.reg_for_type(ty, self.masm)?;
                         self.masm.load(addr, writable!(gc_ref), ty.try_into()?)?;
                         self.context.stack.push(TypedReg::i64(object_addr).into());
-                        if let Some(ty) = exception_ty {
-                            self.context
-                                .stack
-                                .push(TypedReg::new(ty, exception_reg).into());
-                        }
+                        self.context
+                            .stack
+                            .push(TypedReg::new(exn_root_ty, exception_reg).into());
                         self.emit_drc_read_barrier(ty, gc_ref)?;
                         let payload = self.context.pop_to_reg(self.masm, None)?;
-                        if exception_ty.is_some() {
-                            exception_reg = self.context.pop_to_reg(self.masm, None)?.reg;
-                        }
+                        exception_reg = self.context.pop_to_reg(self.masm, None)?.reg;
                         object_addr = self.context.pop_to_reg(self.masm, None)?.reg;
                         self.context.stack.push(payload.into());
                     } else {
@@ -295,6 +296,8 @@ where
             self.context
                 .stack
                 .push(TypedReg::new(ty, exception_reg).into());
+        } else {
+            self.context.free_reg(exception_reg);
         }
         Ok(())
     }
